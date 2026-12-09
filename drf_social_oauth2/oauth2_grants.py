@@ -10,10 +10,11 @@ from logging import getLogger
 from oauthlib.common import Request
 from oauthlib.oauth2.rfc6749 import errors
 from oauthlib.oauth2.rfc6749.grant_types.refresh_token import RefreshTokenGrant
-from social_core.exceptions import MissingBackend, SocialAuthBaseException
+from social_core.exceptions import SocialAuthBaseException
 from social_core.utils import requests
 from social_django.utils import load_backend, load_strategy
 
+from drf_social_oauth2.compat import is_missing_backend, provider_http_error
 from drf_social_oauth2.utils import reverse_social_complete
 
 log = getLogger(__name__)
@@ -105,7 +106,9 @@ class SocialTokenGrant(RefreshTokenGrant):
                 request.backend,
                 reverse_social_complete(request.backend),
             )
-        except MissingBackend:
+        except SocialAuthBaseException as e:
+            if not is_missing_backend(e):
+                raise
             raise errors.InvalidRequestError(
                 description='Invalid backend parameter.', request=request
             )
@@ -113,21 +116,25 @@ class SocialTokenGrant(RefreshTokenGrant):
         # Authenticate with the social backend
         try:
             user = backend.do_auth(access_token=request.token)
-        except requests.HTTPError as e:
+        except (requests.HTTPError, SocialAuthBaseException) as e:
+            http_error = provider_http_error(e)
+            if http_error is None:
+                # On social-auth-core 6.0+ str() is a generic, client-safe
+                # message; the specifics live on the exception's `detail`.
+                raise errors.AccessDeniedError(description=str(e), request=request)
             # The provider's response body may carry sensitive or unbounded
             # content — log it for operators, return only the status code.
+            status_code = http_error.response.status_code
             log.warning(
                 'Social backend %s rejected the token with HTTP %s: %s',
                 request.backend,
-                e.response.status_code,
-                e.response.text,
+                status_code,
+                http_error.response.text,
             )
             raise errors.InvalidRequestError(
-                description=f"Backend responded with HTTP {e.response.status_code}.",
+                description=f"Backend responded with HTTP {status_code}.",
                 request=request,
             )
-        except SocialAuthBaseException as e:
-            raise errors.AccessDeniedError(description=str(e), request=request)
 
         if not user:
             raise errors.InvalidGrantError(

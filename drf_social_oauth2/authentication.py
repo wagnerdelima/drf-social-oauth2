@@ -15,10 +15,11 @@ from rest_framework import HTTP_HEADER_ENCODING
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.request import Request
-from social_core.exceptions import MissingBackend
+from social_core.exceptions import SocialAuthBaseException
 from social_core.utils import requests
 from social_django.utils import load_backend, load_strategy
 
+from drf_social_oauth2.compat import is_missing_backend, provider_http_error
 from drf_social_oauth2.utils import reverse_social_complete
 
 log = getLogger(__name__)
@@ -112,19 +113,22 @@ class SocialAuthentication(BaseAuthentication):
                 reverse_social_complete(backend_name),
             )
             user = backend.do_auth(access_token=token)
-        except MissingBackend:
-            raise AuthenticationFailed('Invalid token header. Invalid backend.')
-        except requests.HTTPError as e:
+        except (requests.HTTPError, SocialAuthBaseException) as e:
+            if is_missing_backend(e):
+                raise AuthenticationFailed('Invalid token header. Invalid backend.')
+            http_error = provider_http_error(e)
+            if http_error is None:
+                raise
             # The provider's response body may carry sensitive or unbounded
             # content — log it for operators, return only the status code.
             log.warning(
                 'Social backend %s rejected the token with HTTP %s: %s',
                 backend_name,
-                e.response.status_code,
-                e.response.text,
+                http_error.response.status_code,
+                http_error.response.text,
             )
             raise AuthenticationFailed(
-                f'Backend responded with HTTP {e.response.status_code}.'
+                f'Backend responded with HTTP {http_error.response.status_code}.'
             )
 
         if not user:

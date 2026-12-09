@@ -1,6 +1,20 @@
 Change log
 ==========
 
+Unreleased
+----------
+
+## What's Changed
+
+* **Support social-auth-core 6.x and 7.x** (social-auth-app-django 7.0+, the only releases available for Django 6.x) (`#289 <https://github.com/wagnerdelima/drf-social-oauth2/issues/289>`_). social-auth-core 6.0 removed ``MissingBackend``, ``NotAllowedToDisconnect`` and ``AuthTokenError``, so importing ``drf_social_oauth2`` failed with ``ImportError``. The package now handles both exception APIs through the new ``drf_social_oauth2.compat`` module; older social-auth-core releases keep working unchanged.
+
+  * Provider HTTP failures, which social-auth-core 6.0+ wraps in its own exceptions instead of raising ``requests.HTTPError``, still produce ``Backend responded with HTTP <status>`` from ``SocialAuthentication`` and the convert-token grant, without echoing the provider's response body.
+  * ``GoogleIdentityBackend`` raises ``drf_social_oauth2.compat.TokenValidationError`` for an ID token that fails validation: ``AuthTokenError`` on social-auth-core < 6, ``AuthResponseError`` on 6.0+. On 6.0+ ``str()`` of the exception is a generic message and the specific reason is in its ``detail`` attribute.
+  * ``GoogleIdentityBackend`` no longer fails every login with ``Backend responded with HTTP 400`` on social-auth-core 7.0+, whose ``GoogleOAuth2`` parent sends the token to Google's *access*-token tokeninfo endpoint. This backend receives an ID token, whose audience it already checks.
+  * ``GoogleIdentityBackend`` keeps the (normalized) email address as the social UID. social-auth-core 6.0 switched its ``GoogleOAuth2`` parent to Google's ``sub`` claim, which would have orphaned every existing association. ``SOCIAL_AUTH_GOOGLE_IDENTITY_USE_UNIQUE_USER_ID = True`` still selects ``sub``.
+  * Associations stored before social-auth-core 6.0 have no recorded identifier key, and social-auth-core refuses to adopt such rows for non-built-in backends. ``GoogleIdentityBackend`` allows it when the stored UID equals the one computed now, which is the match earlier releases made, so existing ``google-identity`` users keep their accounts after upgrading. Set ``SOCIAL_AUTH_GOOGLE_IDENTITY_ALLOW_UNVERIFIED_LEGACY_UID_MIGRATION = False`` to opt out.
+* CI now also tests Django 5.2, 6.0 and 6.1, which is where the newer social-auth-core releases get installed.
+
 3.5.0 - 2026-08-13
 ------------------
 

@@ -38,13 +38,10 @@ from rest_framework.status import (
     HTTP_500_INTERNAL_SERVER_ERROR,
 )
 from rest_framework.views import APIView
-from social_core.exceptions import (
-    MissingBackend,
-    NotAllowedToDisconnect,
-    SocialAuthBaseException,
-)
+from social_core.exceptions import SocialAuthBaseException
 from social_django.utils import load_backend, load_strategy
 
+from drf_social_oauth2.compat import is_disconnect_disallowed, is_missing_backend
 from drf_social_oauth2.oauth2_backends import KeepRequestCore
 from drf_social_oauth2.oauth2_endpoints import SocialTokenServer
 from drf_social_oauth2.oauth2_validators import SocialTokenValidator
@@ -498,7 +495,9 @@ class DisconnectBackendView(APIView):
             backend = load_backend(
                 strategy, backend_name, reverse_social_complete(backend_name)
             )
-        except MissingBackend:
+        except SocialAuthBaseException as e:
+            if not is_missing_backend(e):
+                raise
             return Response(
                 {"backend": ["Invalid backend."]}, status=HTTP_400_BAD_REQUEST
             )
@@ -507,18 +506,18 @@ class DisconnectBackendView(APIView):
             backend.disconnect(
                 user=self.get_object(), association_id=association_id, **kwargs
             )
-        except NotAllowedToDisconnect:
-            # The association is the user's only way to log in. A client
-            # error, not a server crash. Hardcoded message: exception text
-            # must not flow to API clients (CodeQL py/stack-trace-exposure).
-            return Response(
-                {
-                    "detail": "This social account cannot be disconnected "
-                    "because it is your only way to log in."
-                },
-                status=HTTP_400_BAD_REQUEST,
-            )
-        except SocialAuthBaseException:
+        except SocialAuthBaseException as e:
+            if is_disconnect_disallowed(e):
+                # The association is the user's only way to log in. A client
+                # error, not a server crash. Hardcoded message: exception text
+                # must not flow to API clients (CodeQL py/stack-trace-exposure).
+                return Response(
+                    {
+                        "detail": "This social account cannot be disconnected "
+                        "because it is your only way to log in."
+                    },
+                    status=HTTP_400_BAD_REQUEST,
+                )
             logger.exception('Failed to disconnect social backend.')
             return Response(
                 {"detail": "Unable to disconnect the specified backend."},
