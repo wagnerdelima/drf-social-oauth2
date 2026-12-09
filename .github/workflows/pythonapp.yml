@@ -31,11 +31,23 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13']
-        django-version: ['4.2', '5.0', '5.1']
+        # Django <= 5.1 resolves social-auth-core < 6 (MissingBackend & co.);
+        # Django >= 5.2 resolves social-auth-core 6.x (Python 3.10) or 7.x
+        # (Python 3.11+), whose exception API differs (#289). Keep both.
+        django-version: ['4.2', '5.0', '5.1', '5.2', '6.0', '6.1']
         exclude:
           # Django 5.0+ requires Python 3.10+
           - python-version: '3.10'
             django-version: '5.1'
+          # Django 6.0+ requires Python 3.12+
+          - python-version: '3.10'
+            django-version: '6.0'
+          - python-version: '3.11'
+            django-version: '6.0'
+          - python-version: '3.10'
+            django-version: '6.1'
+          - python-version: '3.11'
+            django-version: '6.1'
 
     services:
       postgres:

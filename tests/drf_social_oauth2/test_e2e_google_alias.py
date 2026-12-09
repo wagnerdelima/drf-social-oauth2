@@ -190,6 +190,32 @@ class TestEndToEndGoogleEmailAlias:
         assert AccessToken.objects.filter(user=single).count() == 2
         assert not User.objects.filter(email='jane.doe@googlemail.com').exists()
 
+    def test_association_stored_by_an_earlier_release_is_reused(
+        self, mocker, google_app
+    ):
+        """Issue #289: upgrading social-auth-core must not orphan existing
+        associations. They hold email UIDs (and, after social-auth-app-django
+        8's migrations, an empty id_key, since google-identity is not a
+        built-in backend)."""
+        existing = User.objects.create_user(
+            username='jane.doe', email='jane.doe@gmail.com'
+        )
+        UserSocialAuth.objects.create(
+            user=existing, provider='google-identity', uid='jane.doe@gmail.com'
+        )
+        user_data = self._patch_google(mocker)
+        server = self._server(mocker, google_app)
+
+        user_data.return_value = _google_response('jane.doe@googlemail.com')
+        status, body = _convert_token(server, google_app, 'token-after-upgrade')
+
+        assert status == 200, body
+        assert User.objects.filter(email='jane.doe@gmail.com').count() == 1
+        social = UserSocialAuth.objects.get(provider='google-identity')
+        assert social.user == existing
+        assert social.uid == 'jane.doe@gmail.com'
+        assert AccessToken.objects.filter(user=existing).count() == 1
+
     def test_distinct_local_parts_create_distinct_users(
         self, mocker, google_app
     ):

@@ -13,8 +13,8 @@ from django.urls import reverse_lazy
 from social_core.backends.google import GoogleOAuth2
 from social_core.backends.linkedin import LinkedinOpenIdConnect
 from social_core.backends.oauth import BaseOAuth2
-from social_core.exceptions import AuthTokenError
 
+from drf_social_oauth2.compat import token_validation_error
 from drf_social_oauth2.settings import (
     DRFSO2_PROPRIETARY_BACKEND_NAME,
     DRFSO2_URL_NAMESPACE,
@@ -126,6 +126,56 @@ class GoogleIdentityBackend(GoogleOAuth2):
         {'accounts.google.com', 'https://accounts.google.com'}
     )
 
+    # This backend keys social associations on the (normalized) email address,
+    # and existing deployments hold associations with email UIDs. Since 6.0,
+    # social-auth-core's GoogleOAuth2 parent keys on ``sub`` instead, so pin
+    # the key to keep the same UIDs whichever social-auth-core is installed.
+    ID_KEY: str = 'email'
+
+    def id_key(self) -> str:
+        """Return the claim the social UID is taken from.
+
+        ``SOCIAL_AUTH_GOOGLE_IDENTITY_USE_UNIQUE_USER_ID = True`` makes
+        social-auth-core's Google backends use ``sub`` as the UID; report that
+        key so social-auth-core 6.0+ records the right one.
+        """
+        if self.setting('USE_UNIQUE_USER_ID', False) and not self.setting('ID_KEY'):
+            return 'sub'
+        return super().id_key()
+
+    def allow_unverified_legacy_uid_migration(
+        self, old_id_key: str, id_key: str
+    ) -> bool:
+        """Let social-auth-core 6.0+ adopt associations from earlier releases.
+
+        social-auth-core 6.0+ records which claim each association's UID came
+        from. A row stored before then has no key, and without stored evidence
+        it is only adopted for transitions social-auth-core audited for its
+        built-in backends, so every existing ``google-identity`` user would be
+        locked out after upgrading.
+
+        Allow exactly the match earlier releases made: an unkeyed row whose UID
+        equals the one computed now with the current key. Email UIDs and
+        ``sub`` UIDs cannot collide. Other transitions keep the parent's
+        policy, and ``SOCIAL_AUTH_GOOGLE_IDENTITY_ALLOW_UNVERIFIED_LEGACY_UID_MIGRATION
+        = False`` disables this.
+        """
+        if old_id_key == '' and id_key == self.id_key():
+            return bool(
+                self.setting('ALLOW_UNVERIFIED_LEGACY_UID_MIGRATION', True)
+            )
+        return super().allow_unverified_legacy_uid_migration(old_id_key, id_key)
+
+    def validate_token_audience(self, access_token: str) -> None:
+        """Skip the parent's access-token audience check.
+
+        social-auth-core 7.0+ ``GoogleOAuth2.do_auth`` sends the token to
+        ``tokeninfo?access_token=...``, which Google rejects for the ID token
+        this backend receives. The ID token's audience is checked instead by
+        :meth:`validate_id_token_claims`, which :meth:`user_data` runs before
+        any claim is trusted.
+        """
+
     def get_allowed_audiences(self) -> list[str]:
         """Return the Google OAuth client IDs this application accepts tokens for.
 
@@ -190,9 +240,9 @@ class GoogleIdentityBackend(GoogleOAuth2):
             response: The decoded claims from Google's tokeninfo endpoint.
 
         Raises:
-            AuthTokenError: If the token was issued for a different OAuth
-                client, came from an unexpected issuer, or carries an
-                unverified email address.
+            TokenValidationError: If the token was issued for a different
+                OAuth client, came from an unexpected issuer, or carries an
+                unverified email address (see drf_social_oauth2.compat).
         """
         allowed_audiences = self.get_allowed_audiences()
 
@@ -205,8 +255,11 @@ class GoogleIdentityBackend(GoogleOAuth2):
             presented = set()
 
         if not presented:
-            raise AuthTokenError(
-                self, 'Google ID token is missing the "aud" claim.'
+            raise token_validation_error(
+                self,
+                'Google ID token is missing the "aud" claim.',
+                claim='aud',
+                missing=True,
             )
 
         if presented.isdisjoint(allowed_audiences):
@@ -218,22 +271,27 @@ class GoogleIdentityBackend(GoogleOAuth2):
                 sorted(presented),
                 sorted(allowed_audiences),
             )
-            raise AuthTokenError(
+            raise token_validation_error(
                 self,
                 'Google ID token was issued for a different OAuth client.',
+                claim='aud',
             )
 
         issuer = response.get('iss')
         if issuer not in self.VALID_ISSUERS:
-            raise AuthTokenError(
-                self, f'Google ID token has an unexpected issuer: {issuer!r}.'
+            raise token_validation_error(
+                self,
+                f'Google ID token has an unexpected issuer: {issuer!r}.',
+                claim='iss',
             )
 
         # The social UID defaults to the email address, so an unverified email
         # would let a token holder claim a mailbox they do not control.
         if not claim_is_true(response.get('email_verified')):
-            raise AuthTokenError(
-                self, 'Google ID token carries an unverified email address.'
+            raise token_validation_error(
+                self,
+                'Google ID token carries an unverified email address.',
+                claim='email_verified',
             )
 
     def user_data(
@@ -250,8 +308,8 @@ class GoogleIdentityBackend(GoogleOAuth2):
             Dictionary containing user information from Google.
 
         Raises:
-            AuthTokenError: If the token's claims do not identify it as having
-                been issued to this application.
+            TokenValidationError: If the token's claims do not identify it as
+                having been issued to this application.
         """
         response: dict[str, Any] = self.get_json(
             self.TOKENINFO_URL,

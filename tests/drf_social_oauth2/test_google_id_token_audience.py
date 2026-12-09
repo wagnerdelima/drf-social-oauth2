@@ -19,12 +19,12 @@ from django.contrib.auth.models import User
 from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 from oauth2_provider.models import AccessToken, Application
-from social_core.exceptions import AuthTokenError
 from social_django.models import UserSocialAuth
 from social_django.utils import load_strategy
 
 from drf_social_oauth2 import generate_token
 from drf_social_oauth2.backends import GoogleIdentityBackend, claim_is_true
+from drf_social_oauth2.compat import TokenValidationError
 from drf_social_oauth2.oauth2_endpoints import SocialTokenServer
 
 OWN_CLIENT_ID = 'legit-target-app-456.apps.googleusercontent.com'
@@ -48,6 +48,15 @@ def _claims(**overrides) -> dict:
     return claims
 
 
+def _reason(error: Exception) -> str:
+    """The specific rejection reason, whichever social-auth-core is installed.
+
+    social-auth-core 6.0+ keeps it in ``detail`` and makes ``str()`` a generic
+    client-safe message; older releases put it in ``str()``.
+    """
+    return getattr(error, 'detail', None) or str(error)
+
+
 def _backend() -> GoogleIdentityBackend:
     return GoogleIdentityBackend(
         strategy=load_strategy(request=None),
@@ -60,10 +69,10 @@ class TestAudienceValidation:
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
     def test_token_for_attacker_owned_client_is_rejected(self):
-        with pytest.raises(AuthTokenError) as excinfo:
+        with pytest.raises(TokenValidationError) as excinfo:
             _backend().validate_id_token_claims(_claims(aud=ATTACKER_CLIENT_ID))
 
-        assert 'different OAuth client' in str(excinfo.value)
+        assert 'different OAuth client' in _reason(excinfo.value)
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
     def test_token_for_own_client_is_accepted(self):
@@ -75,18 +84,22 @@ class TestAudienceValidation:
         claims = _claims()
         del claims['aud']
 
-        with pytest.raises(AuthTokenError, match='missing the "aud" claim'):
+        with pytest.raises(TokenValidationError) as excinfo:
             _backend().validate_id_token_claims(claims)
+
+        assert 'missing the "aud" claim' in _reason(excinfo.value)
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
     def test_empty_audience_claim_is_rejected(self):
-        with pytest.raises(AuthTokenError, match='missing the "aud" claim'):
+        with pytest.raises(TokenValidationError) as excinfo:
             _backend().validate_id_token_claims(_claims(aud=''))
+
+        assert 'missing the "aud" claim' in _reason(excinfo.value)
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
     def test_substring_audience_does_not_match(self):
         """Matching is exact — a prefix of a real client ID must not pass."""
-        with pytest.raises(AuthTokenError):
+        with pytest.raises(TokenValidationError):
             _backend().validate_id_token_claims(_claims(aud='legit'))
 
     @override_settings(
@@ -106,7 +119,7 @@ class TestAudienceValidation:
             _claims(aud='web-client.apps.googleusercontent.com')
         )
 
-        with pytest.raises(AuthTokenError):
+        with pytest.raises(TokenValidationError):
             backend.validate_id_token_claims(_claims(aud=ATTACKER_CLIENT_ID))
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
@@ -118,7 +131,7 @@ class TestAudienceValidation:
             _claims(aud=[ATTACKER_CLIENT_ID, OWN_CLIENT_ID])
         )
 
-        with pytest.raises(AuthTokenError):
+        with pytest.raises(TokenValidationError):
             backend.validate_id_token_claims(_claims(aud=[ATTACKER_CLIENT_ID]))
 
 
@@ -213,16 +226,20 @@ class TestIssuerValidation:
         'issuer', ['https://accounts.google.com.evil.test', 'evil.test', '', None]
     )
     def test_other_issuers_are_rejected(self, issuer):
-        with pytest.raises(AuthTokenError, match='unexpected issuer'):
+        with pytest.raises(TokenValidationError) as excinfo:
             _backend().validate_id_token_claims(_claims(iss=issuer))
+
+        assert 'unexpected issuer' in _reason(excinfo.value)
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
     def test_missing_issuer_is_rejected(self):
         claims = _claims()
         del claims['iss']
 
-        with pytest.raises(AuthTokenError, match='unexpected issuer'):
+        with pytest.raises(TokenValidationError) as excinfo:
             _backend().validate_id_token_claims(claims)
+
+        assert 'unexpected issuer' in _reason(excinfo.value)
 
 
 class TestEmailVerification:
@@ -236,16 +253,20 @@ class TestEmailVerification:
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
     @pytest.mark.parametrize('verified', [False, 'false', '', None, 0, 'yes'])
     def test_unverified_email_is_rejected(self, verified):
-        with pytest.raises(AuthTokenError, match='unverified email'):
+        with pytest.raises(TokenValidationError) as excinfo:
             _backend().validate_id_token_claims(_claims(email_verified=verified))
+
+        assert 'unverified email' in _reason(excinfo.value)
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
     def test_missing_email_verified_is_rejected(self):
         claims = _claims()
         del claims['email_verified']
 
-        with pytest.raises(AuthTokenError, match='unverified email'):
+        with pytest.raises(TokenValidationError) as excinfo:
             _backend().validate_id_token_claims(claims)
+
+        assert 'unverified email' in _reason(excinfo.value)
 
 
 class TestClaimIsTrue:
@@ -270,7 +291,7 @@ class TestUserDataValidatesBeforeReturning:
             backend, 'get_json', return_value=_claims(aud=ATTACKER_CLIENT_ID)
         )
 
-        with pytest.raises(AuthTokenError):
+        with pytest.raises(TokenValidationError):
             backend.user_data('any-google-signed-id-token')
 
     @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
@@ -286,6 +307,20 @@ class TestUserDataValidatesBeforeReturning:
         get_json = mocker.patch.object(backend, 'get_json', return_value=_claims())
 
         backend.user_data('the-token')
+
+        get_json.assert_called_once_with(
+            GoogleIdentityBackend.TOKENINFO_URL, params={'id_token': 'the-token'}
+        )
+
+    @override_settings(SOCIAL_AUTH_GOOGLE_IDENTITY_AUDIENCE=OWN_CLIENT_ID)
+    def test_do_auth_does_not_treat_the_id_token_as_an_access_token(self, mocker):
+        """social-auth-core 7.0+ GoogleOAuth2.do_auth also checks the token at
+        tokeninfo?access_token=..., which Google rejects for an ID token."""
+        backend = _backend()
+        get_json = mocker.patch.object(backend, 'get_json', return_value=_claims())
+        mocker.patch.object(backend.strategy, 'authenticate', return_value='user')
+
+        assert backend.do_auth('the-token') == 'user'
 
         get_json.assert_called_once_with(
             GoogleIdentityBackend.TOKENINFO_URL, params={'id_token': 'the-token'}
